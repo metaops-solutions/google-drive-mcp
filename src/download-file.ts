@@ -1,4 +1,5 @@
 import { createWriteStream, existsSync, renameSync, statSync, unlinkSync } from 'fs';
+import { assertLocalFilesAllowed } from './utils/localFiles.js';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path';
 import { pipeline } from 'stream/promises';
 
@@ -142,6 +143,7 @@ export async function downloadDriveFile(
   args: DownloadFileArgs,
   log: (message: string, data?: unknown) => void,
 ): Promise<DownloadFileResult> {
+  assertLocalFilesAllowed();
   if (!isAbsolute(args.localPath)) {
     throw new Error('localPath must be an absolute path');
   }

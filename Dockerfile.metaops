@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1.7
+#
+# MetaOps fork: self-contained build of the server for the hetzner-k3s cluster.
+# Upstream's Dockerfile copies a dist/ built on the host; this one builds from
+# source in a builder stage. Kept as a separate file (with its own
+# Dockerfile.metaops.dockerignore) so syncing from upstream never conflicts.
+#
+# Base image pinned by multi-arch index digest. Resolve a new one with:
+#   docker buildx imagetools inspect node:24-alpine
+FROM node:24-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf AS builder
+
+WORKDIR /app
+
+ARG TARGETARCH
+
+COPY package.json package-lock.json ./
+# --ignore-scripts: no dependency lifecycle scripts (the main npm malware vector).
+RUN --mount=type=cache,id=npm-$TARGETARCH,target=/root/.npm,sharing=locked \
+    npm ci --ignore-scripts --no-audit --no-fund
+
+COPY tsconfig.json ./
+COPY scripts/ ./scripts/
+COPY src/ ./src/
+RUN npm run build
+
+FROM node:24-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf AS release
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+
+ARG TARGETARCH
+
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,id=npm-$TARGETARCH,target=/root/.npm,sharing=locked \
+    npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+COPY --from=builder /app/dist ./dist
+COPY LICENSE ./
+
+USER node
+
+# Streamable HTTP on 0.0.0.0:3100. This mode has NO authentication of its own:
+# whoever reaches /mcp acts as the configured Google identity. Only run it
+# behind something that authenticates callers (the cluster uses Istio JWT
+# validation, see hetzner-k3s-flux-config/apps/base/gdrive-mcp).
+# GOOGLE_DRIVE_MCP_DISABLE_LOCAL_FILES: remote callers must not read or write
+# this container's files (e.g. the service-account key); see src/utils/localFiles.ts.
+ENV MCP_TRANSPORT=http \
+    MCP_HTTP_HOST=0.0.0.0 \
+    MCP_HTTP_PORT=3100 \
+    GOOGLE_DRIVE_MCP_DISABLE_LOCAL_FILES=true
+EXPOSE 3100
+
+ENTRYPOINT ["node", "dist/index.js"]

@@ -3,6 +3,7 @@ import type { drive_v3 } from 'googleapis';
 import { existsSync, statSync, createReadStream } from 'fs';
 import { Readable } from 'stream';
 import { mkdtemp, readFile, writeFile, rm } from 'fs/promises';
+import { localFilesDenied } from '../utils/localFiles.js';
 import { tmpdir } from 'os';
 import { basename, extname, join } from 'path';
 import pdfLib from 'pdf-lib';
@@ -1654,6 +1655,8 @@ export async function handleTool(
       let contentBuffer: Buffer | undefined;
       let contentSize: number;
       if (data.localPath) {
+        const localDenied = localFilesDenied();
+        if (localDenied) return errorResponse(localDenied);
         // Validate local file exists
         if (!existsSync(data.localPath)) {
           return errorResponse(`File not found: ${data.localPath}`);
@@ -2179,6 +2182,8 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
+      const pdfLocalDenied = localFilesDenied();
+      if (pdfLocalDenied) return errorResponse(pdfLocalDenied);
       if (!existsSync(data.localPath)) return errorResponse(`File not found: ${data.localPath}`);
       const parentId = await ctx.resolveFolderId(data.parentFolderId);
 

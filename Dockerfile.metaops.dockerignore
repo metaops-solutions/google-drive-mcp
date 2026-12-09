@@ -1,0 +1,8 @@
+# Used instead of .dockerignore when building with -f Dockerfile.metaops.
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!scripts/
+!src/
+!LICENSE
