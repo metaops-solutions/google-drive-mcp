@@ -1,0 +1,142 @@
+# MetaOps fork: build the image we deploy to the hetzner-k3s cluster and push it
+# to ghcr.io/metaops-solutions/google-drive-mcp.
+#
+# Kept in its own file, and building Dockerfile.metaops, so syncing the fork
+# from upstream (piotr-agier/google-drive-mcp) never conflicts with it.
+#
+# Tags pushed on push to master / manual run: sha-<7 char sha>, master.
+# Pull requests build the image (amd64) and run a smoke test, but push nothing.
+#
+# The Flux deployment pins an immutable sha-<...>@digest; bump it in
+# hetzner-k3s-flux-config/apps/base/gdrive-mcp/deployment.yaml to roll out.
+name: MetaOps image
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+    branches: ["master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metaops-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit tests
+        # Unit tests only: the integration suite has a timing-sensitive HTTP
+        # idle-timeout test that is flaky upstream too.
+        run: npm run test:unit
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=sha,format=short,prefix=sha-,enable=${{ github.event_name != 'pull_request' }}
+            type=raw,value=master,enable=${{ github.ref == 'refs/heads/master' }}
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.metaops
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: google-drive-mcp:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test (HTTP transport, local files refused)
+        run: |
+          # Throwaway service-account key: initialize/tools/list never call Google.
+          openssl genrsa -out /tmp/k.pem 2048
+          python3 -c 'import json; json.dump({"type":"service_account","project_id":"ci","private_key_id":"x","private_key":open("/tmp/k.pem").read(),"client_email":"ci@ci.iam.gserviceaccount.com","client_id":"1","token_uri":"https://oauth2.googleapis.com/token"}, open("/tmp/sa.json","w"))'
+          chmod 644 /tmp/sa.json
+          docker run -d --name smoke --read-only -p 3100:3100 \
+            -v /tmp/sa.json:/secrets/sa.json:ro \
+            -e GOOGLE_APPLICATION_CREDENTIALS=/secrets/sa.json \
+            google-drive-mcp:smoke
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:3100/mcp || true)
+            [ "$code" != "000" ] && break; sleep 1
+          done
+          ct='Content-Type: application/json'; ac='Accept: application/json, text/event-stream'
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          curl -fsS -D /tmp/h.txt -o /dev/null -H "$ct" -H "$ac" -d "$init" localhost:3100/mcp
+          sid=$(grep -i '^mcp-session-id' /tmp/h.txt | tr -d '\r' | awk '{print $2}')
+          test -n "$sid" || { echo "no session id"; docker logs smoke; exit 1; }
+          hdr=(-H "$ct" -H "$ac" -H "mcp-session-id: $sid" -H 'mcp-protocol-version: 2025-06-18')
+          curl -fsS -o /dev/null "${hdr[@]}" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' localhost:3100/mcp
+          out=$(curl -fsS "${hdr[@]}" -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"uploadFile","arguments":{"name":"x","localPath":"/secrets/sa.json"}}}' localhost:3100/mcp)
+          echo "$out" | grep -q 'Local file paths are disabled' || { echo "local file guard missing: $out"; exit 1; }
+          docker rm -f smoke
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.metaops
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: mode=max
+          sbom: true

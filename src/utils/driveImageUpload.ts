@@ -1,4 +1,5 @@
 import { existsSync, createReadStream } from 'fs';
+import { assertLocalFilesAllowed } from './localFiles.js';
 import { basename, extname } from 'path';
 import type { ToolContext } from '../types.js';
 
@@ -24,6 +25,7 @@ export async function uploadImageToDrive(
 ): Promise<UploadedImage> {
   const { parentFolderId, makePublic = false } = options;
 
+  assertLocalFilesAllowed();
   if (!existsSync(localFilePath)) {
     throw new Error(`Image file not found: ${localFilePath}`);
   }
